@@ -10,6 +10,15 @@ export interface AppConfig {
     personalDb: string; // путь к PersonalManagement.benchmark
     accessDb: string; // путь к AccessController.benchmark
   };
+  sqlServer: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    password: string;
+    tableName: string;
+  };
   sync: {
     enabled: boolean;
     intervalSeconds: number; // интервал автосинхронизации
@@ -27,6 +36,15 @@ const DEFAULT_CONFIG: AppConfig = {
     attendanceDb: "",
     personalDb: "",
     accessDb: "",
+  },
+  sqlServer: {
+    enabled: true,
+    host: "localhost",
+    port: 1433,
+    database: "ivms_attendance",
+    user: "ivms_user",
+    password: "Ivms2024!",
+    tableName: "attendance_records",
   },
   sync: {
     enabled: false,
@@ -53,7 +71,7 @@ export function getConfig(): AppConfig {
   try {
     const raw = fs.readFileSync(CONFIG_PATH, "utf-8");
     const parsed = JSON.parse(raw);
-    return { ...DEFAULT_CONFIG, ...parsed, ivms: { ...DEFAULT_CONFIG.ivms, ...parsed.ivms }, sync: { ...DEFAULT_CONFIG.sync, ...parsed.sync } };
+    return { ...DEFAULT_CONFIG, ...parsed, ivms: { ...DEFAULT_CONFIG.ivms, ...parsed.ivms }, sqlServer: { ...DEFAULT_CONFIG.sqlServer, ...parsed.sqlServer }, sync: { ...DEFAULT_CONFIG.sync, ...parsed.sync } };
   } catch {
     return { ...DEFAULT_CONFIG };
   }
@@ -64,6 +82,7 @@ export function saveConfig(config: Partial<AppConfig>): AppConfig {
   const current = getConfig();
   const merged: AppConfig = {
     ivms: { ...current.ivms, ...(config.ivms || {}) },
+    sqlServer: { ...current.sqlServer, ...(config.sqlServer || {}) },
     sync: { ...current.sync, ...(config.sync || {}) },
   };
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf-8");

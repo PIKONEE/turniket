@@ -9,7 +9,7 @@ function openReadOnly(dbPath: string): Database.Database | null {
   if (!dbPath || !validateSqliteFile(dbPath)) return null;
   try {
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    db.pragma("journal_mode = WAL");
+    // Не используем pragma, так как даже в read-only режиме это может вызывать ошибки
     return db;
   } catch (err) {
     console.error(`[ivms-reader] Не удалось открыть БД: ${dbPath}`, err);

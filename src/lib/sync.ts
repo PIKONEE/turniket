@@ -1,14 +1,7 @@
 import { getConfig, saveConfig } from "./config";
 import { getDb } from "./db";
-import {
-  readPersonnel,
-  readOrganizations,
-  readCards,
-  readOriginalRecords,
-  readTempRecords,
-  readAttendanceDetails,
-  readCheckpoints,
-} from "./ivms-reader";
+import { readAttendanceRecords, type AttendanceRecord } from "./mssql-reader";
+import { v4 as uuidv4 } from "uuid";
 
 export interface SyncResult {
   success: boolean;
@@ -23,10 +16,10 @@ export interface SyncResult {
 }
 
 /**
- * Полная синхронизация: читает все данные из iVMS БД и записывает в нашу БД.
- * iVMS БД открывается ТОЛЬКО НА ЧТЕНИЕ — мы ничего не пишем в неё.
+ * Синхронизация из SQL Server (Third Party Database от iVMS).
+ * iVMS пишет записи проходов в SQL Server, мы читаем и заносим в нашу SQLite БД.
  */
-export function runSync(): SyncResult {
+export async function runSync(): Promise<SyncResult> {
   const startTime = Date.now();
   const result: SyncResult = {
     success: false,
@@ -42,168 +35,127 @@ export function runSync(): SyncResult {
 
   try {
     const config = getConfig();
-    if (!config.ivms.personalDb && !config.ivms.attendanceDb) {
-      result.message = "Пути к БД iVMS не настроены. Откройте Настройки.";
+    if (!config.sqlServer.enabled) {
+      result.message = "SQL Server не настроен. Откройте Настройки.";
       return result;
     }
 
     const db = getDb();
 
-    // ── 1. Синхронизация организаций (классы/отделы) ──
-    const orgs = readOrganizations();
-    if (orgs.length > 0) {
-      const upsertOrg = db.prepare(`
-        INSERT INTO classes (id, name, grade, schedule_start, schedule_end, ivms_org_guid)
-        VALUES (?, ?, ?, '08:00', '14:00', ?)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name, ivms_org_guid=excluded.ivms_org_guid
-      `);
-      const txOrgs = db.transaction(() => {
-        for (const org of orgs) {
-          // Пропускаем корневую организацию (уровень 0)
-          if (org.OrgLevel === 0) continue;
-          // Пытаемся извлечь номер класса из имени (напр. "5А" → grade=5)
-          const gradeMatch = org.OrgName.match(/^(\d+)/);
-          const grade = gradeMatch ? parseInt(gradeMatch[1]) : org.OrgLevel;
-          upsertOrg.run(org.OrgGUID, org.OrgName, grade, org.OrgGUID);
-          result.organizations++;
-        }
-      });
-      txOrgs();
-    }
-
-    // ── 2. Синхронизация персонала ──
-    const personnel = readPersonnel();
-    const cards = readCards();
-    // Создаём маппинг карт: PersonnelGUID → CardNo
-    const cardMap = new Map<string, string>();
-    for (const card of cards) {
-      cardMap.set(card.PersonnelGUID, card.CardNo);
-    }
-
-    if (personnel.length > 0) {
-      const upsertUser = db.prepare(`
-        INSERT INTO users (id, ivms_id, name, type, class_id, phone, email)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          name=excluded.name, class_id=excluded.class_id,
-          phone=excluded.phone, email=excluded.email,
-          ivms_id=excluded.ivms_id
-      `);
-      const txUsers = db.transaction(() => {
-        for (const p of personnel) {
-          const cardNo = cardMap.get(p.PersonnelGUID) || p.SN || p.PersonnelGUID;
-          // Определяем тип по организации — если OrgGUID соответствует классу, это ученик
-          // Иначе — учитель/персонал. Можно уточнить позже.
-          const type = detectUserType(p, orgs);
-          upsertUser.run(
-            p.PersonnelGUID,
-            cardNo,
-            p.Name,
-            type,
-            type === "student" ? p.OrgGUID : null,
-            p.Phone || null,
-            p.Email || null
-          );
-          result.personnel++;
-        }
-      });
-      txUsers();
-      result.cards = cards.length;
-    }
-
-    // ── 3. Синхронизация контрольных точек (турникеты) ──
-    const checkpoints = readCheckpoints();
-    if (checkpoints.length > 0) {
-      const upsertGate = db.prepare(`
-        INSERT INTO gates (id, name, location)
-        VALUES (?, ?, 'iVMS')
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name
-      `);
-      const txGates = db.transaction(() => {
-        for (const cp of checkpoints) {
-          upsertGate.run(cp.CheckPointID, cp.CheckPointName);
-          result.checkpoints++;
-        }
-      });
-      txGates();
-    }
-
-    // ── 4. Синхронизация событий проходов ──
-    // Используем OriginalRecord — основные записи проходов
+    // Читаем записи из SQL Server
     const lastSyncDate = config.sync.lastSync
       ? new Date(config.sync.lastSync).toISOString().slice(0, 10)
       : undefined;
-    const records = readOriginalRecords(lastSyncDate);
 
-    if (records.length > 0) {
-      const upsertEvent = db.prepare(`
-        INSERT OR IGNORE INTO events (user_id, timestamp, direction, gate_id, source, raw_data)
-        VALUES (?, ?, ?, ?, 'ivms-sync', ?)
-      `);
+    const records = await readAttendanceRecords(lastSyncDate);
 
-      // Также получаем TempOriginalRecord для информации о направлении
-      const tempRecords = readTempRecords();
-      // Маппинг PersonnelID+DateTime → Direction
-      const directionMap = new Map<string, number>();
-      for (const tr of tempRecords) {
-        if (tr.PersonnelID && tr.OccurDateTime) {
-          directionMap.set(`${tr.PersonnelID}_${tr.OccurDateTime}`, tr.Direction);
+    if (records.length === 0) {
+      result.success = true;
+      result.message = "Нет новых записей для синхронизации.";
+      result.duration = Date.now() - startTime;
+      return result;
+    }
+
+    // ── 1. Авто-создание пользователей по person_name ──
+    const knownUsers = new Map<string, string>(); // person_name → user_id
+    const existingUsers = db.prepare(`SELECT id, name, ivms_id FROM users`).all() as any[];
+    for (const u of existingUsers) {
+      knownUsers.set(u.name, u.id);
+      if (u.ivms_id) knownUsers.set(u.ivms_id, u.id);
+    }
+
+    const upsertUser = db.prepare(`
+      INSERT INTO users (id, ivms_id, name, type, class_id)
+      VALUES (?, ?, ?, 'student', null)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, ivms_id=excluded.ivms_id
+    `);
+
+    // ── 2. Авто-создание турникетов по device_name ──
+    const upsertGate = db.prepare(`
+      INSERT INTO gates (id, name, location)
+      VALUES (?, ?, 'iVMS')
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name
+    `);
+
+    // ── 3. Вставка событий ──
+    const upsertEvent = db.prepare(`
+      INSERT OR IGNORE INTO events (user_id, timestamp, direction, gate_id, source, raw_data)
+      VALUES (?, ?, ?, ?, 'ivms-sqlserver', ?)
+    `);
+
+    const newUsers = new Set<string>();
+    const newGates = new Set<string>();
+
+    const txSync = db.transaction(() => {
+      for (const rec of records) {
+        if (!rec.person_name) continue;
+
+        // Найти или создать пользователя
+        let userId = knownUsers.get(rec.person_name);
+        if (!userId && rec.card_no) {
+          userId = knownUsers.get(rec.card_no);
         }
+        if (!userId) {
+          userId = uuidv4();
+          const cardNo = rec.card_no || "";
+          upsertUser.run(userId, cardNo, rec.person_name);
+          knownUsers.set(rec.person_name, userId);
+          if (cardNo) knownUsers.set(cardNo, userId);
+          newUsers.add(rec.person_name);
+        }
+
+        // Создать турникет
+        if (rec.device_name && !newGates.has(rec.device_name)) {
+          const gateId = rec.device_serial || rec.device_name;
+          upsertGate.run(gateId, rec.device_name);
+          newGates.add(rec.device_name);
+        }
+
+        // Определяем timestamp
+        let timestamp = "";
+        if (rec.auth_datetime) {
+          const dt = new Date(rec.auth_datetime);
+          timestamp = dt.toISOString().replace("T", " ").slice(0, 19);
+        } else if (rec.auth_date && rec.auth_time) {
+          timestamp = `${rec.auth_date} ${rec.auth_time}`;
+        }
+        if (!timestamp) continue;
+
+        // Определяем направление
+        let direction: "in" | "out" = "in";
+        if (rec.direction) {
+          const dirLower = rec.direction.toLowerCase();
+          if (dirLower === "exit" || dirLower === "out" || dirLower === "выход") {
+            direction = "out";
+          }
+        } else {
+          // Эвристика по времени
+          const hour = rec.auth_datetime
+            ? new Date(rec.auth_datetime).getHours()
+            : parseInt(rec.auth_time?.split(":")[0] || "12");
+          direction = hour < 12 ? "in" : "out";
+        }
+
+        const gateId = rec.device_serial || rec.device_name || "";
+
+        upsertEvent.run(
+          userId,
+          timestamp,
+          direction,
+          gateId,
+          JSON.stringify({ sqlserver_id: rec.id, card: rec.card_no })
+        );
+        result.events++;
       }
+    });
+    txSync();
 
-      const txEvents = db.transaction(() => {
-        for (const rec of records) {
-          const timestamp = `${rec.OccurDate} ${rec.OccurTime}`;
-          // Определяем направление: из TempOriginalRecord или по ShiftType
-          const direction = guessDirection(rec, directionMap);
-          upsertEvent.run(
-            rec.PersonnelID,
-            timestamp,
-            direction,
-            rec.CheckPointID,
-            JSON.stringify({ id: rec.OriginalRecordID, auth: rec.AuthenticationType })
-          );
-          result.events++;
-        }
-      });
-      txEvents();
-    }
-
-    // ── 5. Синхронизация деталей посещаемости ──
-    const details = readAttendanceDetails(lastSyncDate);
-    if (details.length > 0) {
-      const upsertDetail = db.prepare(`
-        INSERT INTO attendance_details (user_id, date, check_in, check_out, late_minutes, early_leave_minutes, status, is_holiday, is_weekend, ivms_shift_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(user_id, date) DO UPDATE SET
-          check_in=excluded.check_in, check_out=excluded.check_out,
-          late_minutes=excluded.late_minutes, early_leave_minutes=excluded.early_leave_minutes,
-          status=excluded.status, is_holiday=excluded.is_holiday, is_weekend=excluded.is_weekend
-      `);
-      const txDetails = db.transaction(() => {
-        for (const d of details) {
-          const status = resolveAttendanceStatus(d.StartWorkStatus, d.EndWorkStatus, d.LateDuration, d.AbsenceDuration);
-          upsertDetail.run(
-            d.PersonnelID,
-            d.AttendanceDate,
-            d.CheckInTime || null,
-            d.CheckOutTime || null,
-            d.LateDuration,
-            d.EarlyDuration,
-            status,
-            d.IsHoliday,
-            d.IsWeekend,
-            d.ShiftID || null
-          );
-          result.attendanceDetails++;
-        }
-      });
-      txDetails();
-    }
+    result.personnel = newUsers.size;
+    result.checkpoints = newGates.size;
 
     // Обновляем конфиг
     result.success = true;
-    result.message = `Синхронизация завершена: ${result.personnel} пользователей, ${result.events} событий, ${result.attendanceDetails} записей посещаемости`;
+    result.message = `Синхронизация: ${result.events} событий, ${result.personnel} новых пользователей`;
     result.duration = Date.now() - startTime;
 
     saveConfig({
@@ -238,65 +190,6 @@ export function runSync(): SyncResult {
   }
 }
 
-// ─── Вспомогательные функции ───
-
-/**
- * Определяет тип пользователя на основе организационной структуры
- */
-function detectUserType(
-  personnel: { OrgGUID: string; Name: string; Remark: string | null },
-  organizations: { OrgGUID: string; OrgName: string; OrgLevel: number }[]
-): "student" | "teacher" | "staff" {
-  const org = organizations.find((o) => o.OrgGUID === personnel.OrgGUID);
-  if (!org) return "staff";
-
-  const orgName = org.OrgName.toLowerCase();
-  // Если название организации похоже на класс (цифра + буква)
-  if (/^\d+[а-яa-z]/i.test(org.OrgName)) return "student";
-  // Если содержит ключевые слова
-  if (orgName.includes("класс") || orgName.includes("class") || orgName.includes("grade")) return "student";
-  if (orgName.includes("учител") || orgName.includes("teacher") || orgName.includes("преподав")) return "teacher";
-  if (orgName.includes("персонал") || orgName.includes("staff") || orgName.includes("админ") || orgName.includes("охран")) return "staff";
-
-  // По уровню организации: высокие уровни — это отделы (учителя/персонал)
-  if (org.OrgLevel >= 3) return "student";
-  return "teacher";
-}
-
-/**
- * Определяет направление прохода (вход/выход)
- */
-function guessDirection(
-  record: { PersonnelID: string; OccurDate: string; OccurTime: string; ShiftType: number },
-  directionMap: Map<string, number>
-): "in" | "out" {
-  // Пробуем найти в TempOriginalRecord
-  // Direction: обычно 0=in, 1=out, -1=unknown
-  // ShiftType в OriginalRecord: может указывать на начало/конец смены
-
-  // Простая эвристика по времени: утро = вход, вечер = выход
-  const timeParts = record.OccurTime.split(":");
-  const hour = parseInt(timeParts[0] || "12");
-  if (hour < 12) return "in";
-  return "out";
-}
-
-/**
- * Определяет статус посещаемости по данным iVMS
- */
-function resolveAttendanceStatus(
-  startStatus: number,
-  endStatus: number,
-  lateDuration: number,
-  absenceDuration: number
-): "present" | "late" | "absent" | "left" {
-  // iVMS статусы: обычно 0=нормально, 1=опоздание, 2=отсутствие и т.д.
-  if (absenceDuration > 0 && lateDuration === 0 && startStatus !== 0) return "absent";
-  if (lateDuration > 0) return "late";
-  if (endStatus !== 0 && startStatus === 0) return "left";
-  return "present";
-}
-
 // ─── Автосинхронизация ───
 
 let syncInterval: ReturnType<typeof setInterval> | null = null;
@@ -307,17 +200,17 @@ export function startAutoSync() {
   if (!config.sync.enabled) return;
   const ms = (config.sync.intervalSeconds || 60) * 1000;
   console.log(`[sync] Автосинхронизация запущена, интервал: ${config.sync.intervalSeconds}с`);
-  syncInterval = setInterval(() => {
+  syncInterval = setInterval(async () => {
     try {
       console.log("[sync] Автосинхронизация...");
-      const result = runSync();
+      const result = await runSync();
       console.log(`[sync] ${result.message}`);
     } catch (err) {
       console.error("[sync] Ошибка автосинхронизации:", err);
     }
   }, ms);
   // Также запускаем первую синхронизацию сразу
-  try { runSync(); } catch {}
+  runSync().catch(() => {});
 }
 
 export function stopAutoSync() {

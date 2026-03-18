@@ -24,6 +24,15 @@ interface AppConfig {
     personalDb: string;
     accessDb: string;
   };
+  sqlServer: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    password: string;
+    tableName: string;
+  };
   sync: {
     enabled: boolean;
     intervalSeconds: number;
@@ -43,7 +52,7 @@ interface ConnectionStatus {
 
 export default function SettingsPage() {
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [connection, setConnection] = useState<ConnectionStatus | null>(null);
+  const [connection, setConnection] = useState<any>(null);
   const [serverPath, setServerPath] = useState("");
   const [syncInterval, setSyncInterval] = useState(60);
   const [loading, setLoading] = useState(true);
@@ -52,6 +61,15 @@ export default function SettingsPage() {
   const [testing, setTesting] = useState(false);
   const [syncResult, setSyncResult] = useState<any>(null);
   const [detectResult, setDetectResult] = useState<any>(null);
+  
+  // SQL Server state
+  const [sqlHost, setSqlHost] = useState("localhost");
+  const [sqlPort, setSqlPort] = useState(1433);
+  const [sqlDatabase, setSqlDatabase] = useState("ivms_attendance");
+  const [sqlUser, setSqlUser] = useState("ivms_user");
+  const [sqlPassword, setSqlPassword] = useState("Ivms2024!");
+  const [sqlTableName, setSqlTableName] = useState("attendance_records");
+  const [sqlEnabled, setSqlEnabled] = useState(true);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -66,6 +84,17 @@ export default function SettingsPage() {
       setConnection(sync.connection);
       setServerPath(cfg.ivms?.serverPath || "");
       setSyncInterval(cfg.sync?.intervalSeconds || 60);
+      
+      // Set SQL Server state
+      if (cfg.sqlServer) {
+        setSqlHost(cfg.sqlServer.host);
+        setSqlPort(cfg.sqlServer.port);
+        setSqlDatabase(cfg.sqlServer.database);
+        setSqlUser(cfg.sqlServer.user);
+        setSqlPassword(cfg.sqlServer.password);
+        setSqlTableName(cfg.sqlServer.tableName);
+        setSqlEnabled(cfg.sqlServer.enabled);
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -107,10 +136,37 @@ export default function SettingsPage() {
       });
       const data = await res.json();
       setConnection(data);
-    } catch (err) {
-      console.error(err);
+      setDetectResult(data);
+    } catch (err: any) {
+      setConnection({ success: false, message: err.message });
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleSaveSqlServer = async () => {
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "saveSqlServer",
+          enabled: sqlEnabled,
+          host: sqlHost,
+          port: sqlPort,
+          database: sqlDatabase,
+          user: sqlUser,
+          password: sqlPassword,
+          tableName: sqlTableName,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        await loadConfig();
+      }
+      setDetectResult(data);
+    } catch (err: any) {
+      setDetectResult({ success: false, message: err.message });
     }
   };
 
@@ -154,7 +210,7 @@ export default function SettingsPage() {
     );
   }
 
-  const isConfigured = config?.ivms?.attendanceDb || config?.ivms?.personalDb;
+  const isConfigured = config?.sqlServer?.enabled;
 
   return (
     <div>
@@ -175,83 +231,110 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      {/* Блок: Подключение к iVMS */}
+      {/* Блок: Подключение к SQL Server */}
       <div className="card p-6 mb-6">
         <h2 className="font-semibold text-gray-900 mb-4 flex items-center gap-2">
-          <Plug className="w-5 h-5 text-primary-500" />
-          Подключение к iVMS-4200
+          <Database className="w-5 h-5 text-primary-500" />
+          Подключение к SQL Server (iVMS Third Party Database)
         </h2>
 
         <div className="space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
-              Путь к папке Server iVMS-4200
-            </label>
-            <div className="flex gap-2">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Хост</label>
               <input
                 type="text"
-                value={serverPath}
-                onChange={(e) => setServerPath(e.target.value)}
-                placeholder="D:\Туриникеты\Server"
-                className="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                value={sqlHost}
+                onChange={(e) => setSqlHost(e.target.value)}
+                placeholder="localhost"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
               />
-              <button
-                onClick={handleDetect}
-                disabled={detecting || !serverPath.trim()}
-                className="btn-primary px-4 py-2 flex items-center gap-2 disabled:opacity-50"
-              >
-                {detecting ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <FolderSearch className="w-4 h-4" />
-                )}
-                Найти БД
-              </button>
             </div>
-            <p className="text-xs text-gray-400 mt-1">
-              Укажите путь к папке Server установки iVMS-4200. Система автоматически найдёт файлы баз данных.
-            </p>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Порт</label>
+              <input
+                type="number"
+                value={sqlPort}
+                onChange={(e) => setSqlPort(parseInt(e.target.value) || 1433)}
+                placeholder="1433"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">База данных</label>
+              <input
+                type="text"
+                value={sqlDatabase}
+                onChange={(e) => setSqlDatabase(e.target.value)}
+                placeholder="ivms_attendance"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Имя пользователя</label>
+              <input
+                type="text"
+                value={sqlUser}
+                onChange={(e) => setSqlUser(e.target.value)}
+                placeholder="ivms_user"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Пароль</label>
+              <input
+                type="password"
+                value={sqlPassword}
+                onChange={(e) => setSqlPassword(e.target.value)}
+                placeholder="Ivms2024!"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Таблица</label>
+              <input
+                type="text"
+                value={sqlTableName}
+                onChange={(e) => setSqlTableName(e.target.value)}
+                placeholder="attendance_records"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              />
+            </div>
           </div>
 
-          {/* Результат автоопределения */}
-          {detectResult && (
-            <div className={`p-4 rounded-lg border text-sm ${
-              detectResult.detected?.found
-                ? "bg-green-50 border-green-200"
-                : "bg-yellow-50 border-yellow-200"
-            }`}>
-              <p className="font-medium mb-2">
-                {detectResult.detected?.found
-                  ? "✅ Все файлы БД найдены!"
-                  : "⚠️ Некоторые файлы не найдены:"}
-              </p>
-              {detectResult.detected?.errors?.map((err: string, i: number) => (
-                <p key={i} className="text-red-600 text-xs">{err}</p>
-              ))}
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              id="sqlEnabled"
+              checked={sqlEnabled}
+              onChange={(e) => setSqlEnabled(e.target.checked)}
+              className="h-4 w-4 text-primary-600 focus:ring-primary-500 border-gray-300 rounded"
+            />
+            <label htmlFor="sqlEnabled" className="text-sm font-medium text-gray-700">
+              Включить синхронизацию с SQL Server
+            </label>
+          </div>
 
-          {/* Статус файлов БД */}
-          {isConfigured && (
-            <div className="space-y-2">
-              <h3 className="text-sm font-medium text-gray-600">Файлы баз данных:</h3>
-              {[
-                { label: "Посещаемость", path: config?.ivms?.attendanceDb, key: "attendance" },
-                { label: "Персонал", path: config?.ivms?.personalDb, key: "personal" },
-                { label: "Контроль доступа", path: config?.ivms?.accessDb, key: "access" },
-              ].map((db) => (
-                <div key={db.key} className="flex items-center gap-2 text-sm">
-                  {db.path ? (
-                    <CheckCircle2 className="w-4 h-4 text-green-500 shrink-0" />
-                  ) : (
-                    <XCircle className="w-4 h-4 text-red-400 shrink-0" />
-                  )}
-                  <span className="font-medium text-gray-700 w-40">{db.label}:</span>
-                  <span className="text-xs text-gray-500 truncate">{db.path || "не найден"}</span>
-                </div>
-              ))}
-            </div>
-          )}
+          <div className="flex gap-2">
+            <button
+              onClick={handleSaveSqlServer}
+              className="btn-primary px-4 py-2 flex items-center gap-2"
+            >
+              Сохранить настройки
+            </button>
+            <button
+              onClick={handleTest}
+              disabled={testing}
+              className="text-sm text-primary-600 hover:text-primary-800 flex items-center gap-1 px-3 py-2 border border-gray-300 rounded-lg"
+            >
+              {testing ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+              Тест подключения
+            </button>
+          </div>
+
+          <p className="text-xs text-gray-400 mt-1">
+            Настройте iVMS Third Party Database для записи данных в SQL Server. Наше приложение будет читать эти данные.
+          </p>
         </div>
       </div>
 
@@ -274,51 +357,23 @@ export default function SettingsPage() {
           </div>
 
           {connection && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className={`p-4 rounded-lg border ${connection.attendance.connected ? "bg-green-50 border-green-200" : "bg-red-50 border-red-200"}`}>
-                <div className="flex items-center gap-2 mb-1">
-                  {connection.attendance.connected ? (
-                    <CheckCircle2 className="w-4 h-4 text-green-600" />
-                  ) : (
-                    <XCircle className="w-4 h-4 text-red-500" />
-                  )}
-                  <span className="font-medium text-sm">Посещаемость</span>
-                </div>
-                {connection.attendance.connected && (
-                  <div className="text-xs text-gray-500 ml-6">
-                    <p>{connection.attendance.tables} таблиц</p>
-                    <p>{connection.attendance.records} записей проходов</p>
-                  </div>
+            <div className={`p-4 rounded-lg border ${connection.success ? "bg-green-50 border-green-200" : "bg-red-50 border-red-200"}`}>
+              <div className="flex items-center gap-2 mb-2">
+                {connection.success ? (
+                  <CheckCircle2 className="w-5 h-5 text-green-600" />
+                ) : (
+                  <XCircle className="w-5 h-5 text-red-500" />
                 )}
+                <span className="font-medium text-sm">SQL Server</span>
               </div>
-
-              <div className={`p-4 rounded-lg border ${connection.personal.connected ? "bg-green-50 border-green-200" : "bg-red-50 border-red-200"}`}>
-                <div className="flex items-center gap-2 mb-1">
-                  {connection.personal.connected ? (
-                    <CheckCircle2 className="w-4 h-4 text-green-600" />
-                  ) : (
-                    <XCircle className="w-4 h-4 text-red-500" />
-                  )}
-                  <span className="font-medium text-sm">Персонал</span>
+              <div className="text-sm text-gray-700">
+                {connection.message}
+              </div>
+              {connection.recordCount !== undefined && (
+                <div className="text-xs text-gray-500 mt-1">
+                  Записей в таблице: {connection.recordCount}
                 </div>
-                {connection.personal.connected && (
-                  <div className="text-xs text-gray-500 ml-6">
-                    <p>{connection.personal.personnel} человек</p>
-                    <p>{connection.personal.orgs} организаций</p>
-                  </div>
-                )}
-              </div>
-
-              <div className={`p-4 rounded-lg border ${connection.access.connected ? "bg-green-50 border-green-200" : "bg-red-50 border-red-200"}`}>
-                <div className="flex items-center gap-2 mb-1">
-                  {connection.access.connected ? (
-                    <CheckCircle2 className="w-4 h-4 text-green-600" />
-                  ) : (
-                    <XCircle className="w-4 h-4 text-red-500" />
-                  )}
-                  <span className="font-medium text-sm">Контроль доступа</span>
-                </div>
-              </div>
+              )}
             </div>
           )}
         </div>
